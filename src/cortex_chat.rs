@@ -392,6 +392,8 @@ pub struct CortexChatPanel {
     focus_input_next_frame: bool,
 }
 
+
+
 impl Default for CortexChatPanel {
     fn default() -> Self {
         let rt = Arc::new(
@@ -1433,5 +1435,97 @@ impl CortexChatPanel {
             Ok(()) => self.status_note = "Salvat în .env".to_string(),
             Err(err) => self.status_note = err,
         }
+    }
+
+    pub fn projects(&self) -> &[ProjectDto] {
+        &self.projects
+    }
+
+    pub fn selected_project_id(&self) -> Option<i64> {
+        self.selected_project_id
+    }
+
+    /// Creează (sau leagă) proiectul pentru `folder` și pornește indexarea completă.
+    pub fn create_and_index_project(&mut self, folder: &Path, ctx: &egui::Context) {
+        self.ensure_connected(ctx);
+        let Some(engine) = self.engine.clone() else {
+            self.status_note = "Nu sunt conectat la PostgreSQL.".to_string();
+            return;
+        };
+
+        let folder_buf = folder.to_path_buf();
+        let name = folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project")
+            .to_string();
+        let git_remote = detect_git_remote(folder);
+
+        self.last_matched_root = Some(folder_buf.clone());
+        self.project_sync_started = true;
+        self.status_note = format!("Se creează și se indexează '{name}'...");
+
+        let rt = self.rt.clone();
+        let tx = self.sender();
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = rt.block_on(async move {
+                let proj_opt = engine
+                    .resolve_or_create_project(
+                        None,
+                        Some(&name),
+                        Some(&folder_buf),
+                        git_remote.as_deref(),
+                        Some("code"),
+                        true,
+                    )
+                    .await
+                    .map_err(|e| format!("Eroare creare proiect: {e}"))?;
+
+                if let Some(ref proj) = proj_opt {
+                    let _ = engine.index_project_dir(proj.id).await;
+                }
+                Ok(proj_opt)
+            });
+
+            let _ = tx.send(LocalWorkerEvent::ProjectResolved(res));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    /// Selectează un proiect existent din DB, actualizează `root_path` dacă i-ai dat un folder și încarcă istoricul.
+    pub fn select_existing_project(
+        &mut self,
+        project_id: i64,
+        folder: Option<&Path>,
+        ctx: &egui::Context,
+    ) {
+        self.selected_project_id = Some(project_id);
+        if let Some(f) = folder {
+            self.last_matched_root = Some(f.to_path_buf());
+            self.project_sync_started = true;
+
+            if let Some(engine) = self.engine.clone() {
+                let f_buf = f.to_path_buf();
+                let rt = self.rt.clone();
+                let tx = self.sender();
+                let repaint_ctx = ctx.clone();
+
+                thread::spawn(move || {
+                    let res = rt.block_on(async move {
+                        engine
+                            .update_project_root(project_id, &f_buf)
+                            .await
+                            .map(Some)
+                            .map_err(|e| format!("Eroare actualizare root_path: {e}"))
+                    });
+                    let _ = tx.send(LocalWorkerEvent::ProjectResolved(res));
+                    repaint_ctx.request_repaint();
+                });
+                return;
+            }
+        }
+        self.load_history_for_project(project_id, ctx);
     }
 }

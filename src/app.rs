@@ -183,10 +183,11 @@ impl RedApp {
 
     fn open_folder_dialog(&mut self) {
         if let Some(folder) = FileDialog::new().pick_folder() {
-            self.explorer.set_root(folder.clone());
-            self.terminal.set_working_dir(folder.clone());
+            let normalized = normalize_wsl_unc_to_drive(folder);
+            self.explorer.set_root(normalized.clone());
+            self.terminal.set_working_dir(normalized.clone());
             self.show_explorer = true;
-            self.status_message = format!("Proiect deschis: {}", folder.display());
+            self.status_message = format!("Proiect deschis: {}", normalized.display());
         }
     }
 
@@ -400,6 +401,13 @@ impl RedApp {
         }
     }
 
+    fn open_cortex_folder(&mut self, folder: PathBuf) {
+        let normalized = normalize_wsl_unc_to_drive(folder);
+        self.explorer.set_root(normalized.clone());
+        self.terminal.set_working_dir(normalized);
+        self.show_explorer = true;
+    }
+
     fn render_menu_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("main_menu_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -559,6 +567,77 @@ impl RedApp {
                             }
                         }
                     });
+                });
+
+                ui.menu_button("Cortex", |ui| {
+                    ui.set_min_width(220.0);
+
+                    if ui.button("New Project...").clicked() {
+                        if let Some(folder) = FileDialog::new().pick_folder() {
+                            let normalized = normalize_wsl_unc_to_drive(folder);
+                            self.open_cortex_folder(normalized.clone());
+                            self.right_panel = RightPanelMode::CortexChat;
+                            self.cortex_chat.create_and_index_project(&normalized, ctx);
+                            self.status_message =
+                                format!("Cortex proiect nou: {}", normalized.display());
+                        }
+                    }
+
+                    ui.menu_button("Open Project", |ui| {
+                        ui.set_min_width(240.0);
+                        let projects = self.cortex_chat.projects().to_vec();
+                        if projects.is_empty() {
+                            ui.weak("Niciun proiect găsit");
+                        } else {
+                            let active_pid = self.cortex_chat.selected_project_id();
+                            for proj in projects {
+                                let prefix = if active_pid == Some(proj.id) {
+                                    "✓ "
+                                } else {
+                                    "   "
+                                };
+                                let label = format!(
+                                    "{prefix}#{} — {} [{}]",
+                                    proj.id, proj.name, proj.project_type
+                                );
+                                if ui.button(label).clicked() {
+                                    let target_dir = proj
+                                        .root_path
+                                        .as_deref()
+                                        .map(PathBuf::from)
+                                        .filter(|p| p.is_dir())
+                                        .or_else(|| FileDialog::new().pick_folder());
+
+                                    if let Some(folder) = target_dir {
+                                        let normalized = normalize_wsl_unc_to_drive(folder);
+                                        self.open_cortex_folder(normalized.clone());
+                                        self.right_panel = RightPanelMode::CortexChat;
+                                        self.cortex_chat.select_existing_project(
+                                            proj.id,
+                                            Some(&normalized),
+                                            ctx,
+                                        );
+                                        self.status_message = format!(
+                                            "Cortex proiect: {} ({})",
+                                            proj.name,
+                                            normalized.display()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    ui.separator();
+
+                    if ui.button("Reindex Current Project").clicked() {
+                        self.right_panel = RightPanelMode::CortexChat;
+                        self.cortex_chat.reindex_full_project(ctx);
+                    }
+
+                    if ui.button("Refresh Projects List").clicked() {
+                        self.cortex_chat.fetch_projects_list(ctx);
+                    }
                 });
             });
         });
@@ -818,7 +897,9 @@ impl eframe::App for RedApp {
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_icon(generate_red_icon()),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_icon(generate_red_icon()),
         ..Default::default()
     };
 
@@ -860,4 +941,17 @@ fn generate_red_icon() -> egui::IconData {
         width: SIZE as u32,
         height: SIZE as u32,
     }
+}
+
+fn normalize_wsl_unc_to_drive(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    for prefix in [r"\\wsl.localhost\Ubuntu", r"\\wsl$\Ubuntu"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let candidate = PathBuf::from(format!("Y:{rest}"));
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    path
 }
