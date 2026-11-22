@@ -3,11 +3,19 @@ use eframe::egui;
 use rfd::FileDialog;
 
 use crate::ai_chat::{ActiveFileContext, AiAction, AiChatPanel};
+use crate::cortex_chat::CortexChatPanel;
 use crate::editor::CodeEditor;
 use crate::explorer::{ExplorerAction, FileExplorer};
 use crate::file_ops;
 use crate::syntax::EditorTheme;
 use crate::terminal::TerminalPanel;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightPanelMode {
+    None,
+    AiChat,
+    CortexChat,
+}
 
 pub struct Tab {
     pub id: usize,
@@ -49,9 +57,10 @@ pub struct RedApp {
     pub explorer: FileExplorer,
     pub terminal: TerminalPanel,
     pub ai_chat: AiChatPanel,
+    pub cortex_chat: CortexChatPanel,
+    pub right_panel: RightPanelMode,
     pub show_explorer: bool,
     pub show_terminal: bool,
-    pub show_ai_chat: bool,
     pub show_line_numbers: bool,
     pub theme: EditorTheme,
     applied_theme: Option<EditorTheme>,
@@ -67,9 +76,10 @@ impl Default for RedApp {
             explorer: FileExplorer::default(),
             terminal: TerminalPanel::default(),
             ai_chat: AiChatPanel::default(),
+            cortex_chat: CortexChatPanel::default(),
+            right_panel: RightPanelMode::CortexChat,
             show_explorer: true,
             show_terminal: true,
-            show_ai_chat: true,
             show_line_numbers: true,
             theme: EditorTheme::default(),
             applied_theme: None,
@@ -140,9 +150,20 @@ impl RedApp {
     }
 
     fn toggle_ai_chat(&mut self) {
-        self.show_ai_chat = !self.show_ai_chat;
-        if self.show_ai_chat {
+        if self.right_panel == RightPanelMode::AiChat {
+            self.right_panel = RightPanelMode::None;
+        } else {
+            self.right_panel = RightPanelMode::AiChat;
             self.ai_chat.request_focus();
+        }
+    }
+
+    fn toggle_cortex_chat(&mut self) {
+        if self.right_panel == RightPanelMode::CortexChat {
+            self.right_panel = RightPanelMode::None;
+        } else {
+            self.right_panel = RightPanelMode::CortexChat;
+            self.cortex_chat.request_focus();
         }
     }
 
@@ -208,6 +229,25 @@ impl RedApp {
         }
     }
 
+    fn notify_active_panel_file_saved(
+        &mut self,
+        path: &std::path::Path,
+        content: &str,
+        egui_ctx: &egui::Context,
+    ) {
+        let root = self.explorer.root.as_ref().map(|r| r.path.as_path());
+        match self.right_panel {
+            RightPanelMode::AiChat => {
+                self.ai_chat.notify_file_saved(root, path, content, egui_ctx);
+            }
+            RightPanelMode::CortexChat => {
+                self.cortex_chat
+                    .notify_file_saved(root, path, content, egui_ctx);
+            }
+            RightPanelMode::None => {}
+        }
+    }
+
     fn save_current_with_ctx(&mut self, ctx: Option<&egui::Context>) {
         let has_path = self
             .tabs
@@ -237,23 +277,11 @@ impl RedApp {
             };
 
             if let (Some((path, content)), Some(egui_ctx)) = (saved_info, ctx) {
-                self.ai_chat.notify_file_saved(
-                    self.explorer
-                        .root
-                        .as_ref()
-                        .map(|root| root.path.as_path()),
-                    &path,
-                    &content,
-                    egui_ctx,
-                );
+                self.notify_active_panel_file_saved(&path, &content, egui_ctx);
             }
         } else {
             self.save_current_as_with_ctx(ctx);
         }
-    }
-
-    fn save_current(&mut self) {
-        self.save_current_with_ctx(None);
     }
 
     fn save_current_as_with_ctx(&mut self, ctx: Option<&egui::Context>) {
@@ -277,21 +305,9 @@ impl RedApp {
             };
 
             if let (Some((path, content)), Some(egui_ctx)) = (saved_info, ctx) {
-                self.ai_chat.notify_file_saved(
-                    self.explorer
-                        .root
-                        .as_ref()
-                        .map(|root| root.path.as_path()),
-                    &path,
-                    &content,
-                    egui_ctx,
-                );
+                self.notify_active_panel_file_saved(&path, &content, egui_ctx);
             }
         }
-    }
-
-    fn save_current_as(&mut self) {
-        self.save_current_as_with_ctx(None);
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -342,6 +358,10 @@ impl RedApp {
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
             egui::Key::I,
         );
+        let toggle_cortex_sc = egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::C,
+        );
         let next_tab_sc = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Tab);
 
         let mut trigger_save = false;
@@ -366,6 +386,8 @@ impl RedApp {
                 self.toggle_terminal();
             } else if i.consume_shortcut(&toggle_ai_sc) {
                 self.toggle_ai_chat();
+            } else if i.consume_shortcut(&toggle_cortex_sc) {
+                self.toggle_cortex_chat();
             } else if i.consume_shortcut(&next_tab_sc) && !self.tabs.is_empty() {
                 self.active_tab = (self.active_tab + 1) % self.tabs.len();
             }
@@ -454,7 +476,7 @@ impl RedApp {
                 });
 
                 ui.menu_button("View", |ui| {
-                    ui.set_min_width(200.0);
+                    ui.set_min_width(220.0);
 
                     let explorer_label = if self.show_explorer {
                         "✓ Explorer"
@@ -468,10 +490,22 @@ impl RedApp {
                         self.show_explorer = !self.show_explorer;
                     }
 
-                    let ai_label = if self.show_ai_chat {
-                        "✓ AI Chat"
+                    let cortex_label = if self.right_panel == RightPanelMode::CortexChat {
+                        "✓ Cortex Chat (Local)"
                     } else {
-                        "   AI Chat"
+                        "   Cortex Chat (Local)"
+                    };
+                    if ui
+                        .add(egui::Button::new(cortex_label).shortcut_text("Ctrl+Shift+C"))
+                        .clicked()
+                    {
+                        self.toggle_cortex_chat();
+                    }
+
+                    let ai_label = if self.right_panel == RightPanelMode::AiChat {
+                        "✓ AI Chat (Remote)"
+                    } else {
+                        "   AI Chat (Remote)"
                     };
                     if ui
                         .add(egui::Button::new(ai_label).shortcut_text("Ctrl+Shift+I"))
@@ -587,16 +621,12 @@ impl RedApp {
         }
     }
 
-    fn render_ai_chat_panel(&mut self, ctx: &egui::Context) {
-        if !self.show_ai_chat {
+    fn render_right_panel(&mut self, ctx: &egui::Context) {
+        if self.right_panel == RightPanelMode::None {
             return;
         }
 
-        let project_root = self
-            .explorer
-            .root
-            .as_ref()
-            .map(|root| root.path.clone());
+        let project_root = self.explorer.root.as_ref().map(|root| root.path.clone());
 
         let active_ctx = self.tabs.get(self.active_tab).map(|tab| {
             let file_name = tab
@@ -635,21 +665,37 @@ impl RedApp {
         let mut close_requested = false;
         let mut ai_action = AiAction::None;
 
-        egui::SidePanel::right("ai_chat_panel")
+        egui::SidePanel::right("right_ai_panel")
             .resizable(true)
             .default_width(340.0)
             .min_width(240.0)
             .max_width(580.0)
-            .show(ctx, |ui| {
-                let (close, act) =
-                    self.ai_chat
-                        .show(ui, ctx, active_ctx.as_ref(), project_root.as_deref());
-                close_requested = close;
-                ai_action = act;
+            .show(ctx, |ui| match self.right_panel {
+                RightPanelMode::AiChat => {
+                    let (close, act) = self.ai_chat.show(
+                        ui,
+                        ctx,
+                        active_ctx.as_ref(),
+                        project_root.as_deref(),
+                    );
+                    close_requested = close;
+                    ai_action = act;
+                }
+                RightPanelMode::CortexChat => {
+                    let (close, act) = self.cortex_chat.show(
+                        ui,
+                        ctx,
+                        active_ctx.as_ref(),
+                        project_root.as_deref(),
+                    );
+                    close_requested = close;
+                    ai_action = act;
+                }
+                RightPanelMode::None => {}
             });
 
         if close_requested {
-            self.show_ai_chat = false;
+            self.right_panel = RightPanelMode::None;
         }
 
         match ai_action {
@@ -745,7 +791,7 @@ impl eframe::App for RedApp {
         self.render_menu_bar(ctx);
         self.render_status_bar(ctx);
         self.render_explorer_panel(ctx);
-        self.render_ai_chat_panel(ctx);
+        self.render_right_panel(ctx);
         self.render_terminal_panel(ctx);
         self.render_tabs_bar(ctx);
 

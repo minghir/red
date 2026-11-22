@@ -723,17 +723,41 @@ impl TerminalPanel {
         }
 
         // Selecție cu mouse-ul
+                // Selecție cu mouse-ul și auto-scroll vertical
         if resp.drag_started_by(PointerButton::Primary) {
             resp.request_focus();
             if let Some(pointer) = resp.interact_pointer_pos() {
                 let cell = pos_to_cell(pointer, origin, char_width, row_height, rows, cols);
-                tab.selection = Some((cell, cell));
+                let adjusted = CellPos {
+                    row: cell.row.saturating_add(tab.scrollback_offset as u16),
+                    col: cell.col,
+                };
+                tab.selection = Some((adjusted, adjusted));
             }
         } else if resp.dragged_by(PointerButton::Primary) {
             if let Some(pointer) = ctx.pointer_interact_pos() {
+                let max_offset = tab
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.state.lock().ok().map(|st| st.history.len()))
+                    .unwrap_or(0);
+
+                if pointer.y < origin.y {
+                    let diff = ((origin.y - pointer.y) / row_height).ceil() as usize;
+                    tab.scrollback_offset = tab.scrollback_offset.saturating_add(diff).min(max_offset);
+                } else if pointer.y > origin.y + (rows as f32) * row_height {
+                    let diff = ((pointer.y - (origin.y + (rows as f32) * row_height)) / row_height).ceil() as usize;
+                    tab.scrollback_offset = tab.scrollback_offset.saturating_sub(diff);
+                }
+
                 let cell = pos_to_cell(pointer, origin, char_width, row_height, rows, cols);
+                let adjusted = CellPos {
+                    row: cell.row.saturating_add(tab.scrollback_offset as u16),
+                    col: cell.col,
+                };
+
                 if let Some((start, _)) = tab.selection {
-                    tab.selection = Some((start, cell));
+                    tab.selection = Some((start, adjusted));
                 }
             }
         } else if resp.double_clicked_by(PointerButton::Primary) {
