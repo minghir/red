@@ -7,5 +7,6 @@ mod syntax;
 mod terminal;
 
 fn main() -> eframe::Result {
+    let _ = dotenvy::dotenv();
     app::run()
 }

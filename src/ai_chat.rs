@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 use serde_json::{json, Value};
@@ -57,6 +58,144 @@ impl TokenUsageInfo {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct LocalCortexManifest {
+    project_id: Option<i64>,
+    name: Option<String>,
+    project_type: Option<String>,
+    git_remote: Option<String>,
+}
+
+fn normalize_git_remote(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches(".git");
+    if let Some(rest) = s.strip_prefix("git@") {
+        return rest.replacen(':', "/", 1).to_ascii_lowercase();
+    }
+    s.strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s)
+        .to_ascii_lowercase()
+}
+
+fn detect_git_remote(root: &Path) -> Option<String> {
+    let git_cfg = root.join(".git/config");
+    let content = std::fs::read_to_string(git_cfg).ok()?;
+    let mut in_origin = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_origin = t.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if in_origin {
+            if let Some(rest) = t.strip_prefix("url") {
+                let val = rest.trim_start_matches('=').trim();
+                if !val.is_empty() {
+                    return Some(normalize_git_remote(val));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_cortex_manifest(root: &Path) -> LocalCortexManifest {
+    let Ok(text) = std::fs::read_to_string(root.join(".cortex.toml")) else {
+        return LocalCortexManifest::default();
+    };
+    let mut m = LocalCortexManifest::default();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        match key {
+            "project_id" => m.project_id = val.parse::<i64>().ok(),
+            "name" => {
+                if !val.is_empty() {
+                    m.name = Some(val);
+                }
+            }
+            "project_type" => {
+                if !val.is_empty() {
+                    m.project_type = Some(val);
+                }
+            }
+            "git_remote" => {
+                if !val.is_empty() {
+                    m.git_remote = Some(normalize_git_remote(&val));
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+fn upsert_dotenv_keys(env_path: &Path, updates: &[(&str, &str)]) -> Result<(), String> {
+    let existing = std::fs::read_to_string(env_path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
+    let mut handled = vec![false; updates.len()];
+
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let without_export = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        let Some((raw_key, _)) = without_export.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_string();
+
+        let mut replacement = None;
+        for (idx, (target_key, target_val)) in updates.iter().enumerate() {
+            if key == *target_key {
+                replacement = Some(format!("{target_key}={target_val}"));
+                handled[idx] = true;
+                break;
+            }
+        }
+
+        if let Some(new_line) = replacement {
+            *line = new_line;
+        }
+    }
+
+    for (idx, (target_key, target_val)) in updates.iter().enumerate() {
+        if !handled[idx] && !target_val.is_empty() {
+            lines.push(format!("{target_key}={target_val}"));
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    std::fs::write(env_path, out)
+        .map_err(|e| format!("Nu pot scrie {}: {e}", env_path.display()))
+}
+
+fn write_cortex_manifest(
+    root: &Path,
+    project_id: i64,
+    name: &str,
+    project_type: &str,
+    git_remote: Option<&str>,
+) {
+    let mut out = String::from("[cortex]\n");
+    out.push_str(&format!("project_id = {project_id}\n"));
+    out.push_str(&format!("name = \"{}\"\n", name.replace('"', "")));
+    out.push_str(&format!("project_type = \"{}\"\n", project_type.replace('"', "")));
+    if let Some(gr) = git_remote.filter(|s| !s.is_empty()) {
+        out.push_str(&format!("git_remote = \"{}\"\n", gr.replace('"', "")));
+    }
+    let _ = std::fs::write(root.join(".cortex.toml"), out);
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: ChatRole,
@@ -90,11 +229,10 @@ struct CortexProjectItem {
 #[derive(Clone)]
 struct AiConfig {
     mode: ChatBackendMode,
-    // Setări Cortex HTTP Server
     cortex_url: String,
     cortex_token: String,
-    cortex_provider: String, // "google" sau "ollama"
-    // Setări fallback OpenAI / Ollama direct
+    cortex_provider: String,
+    cortex_ollama_model: Option<String>,
     api_url: String,
     model: String,
     api_key: String,
@@ -102,11 +240,15 @@ struct AiConfig {
 
 impl Default for AiConfig {
     fn default() -> Self {
-        let cortex_url = std::env::var("CORTEX_URL")
-            .unwrap_or_else(|_| "http://localhost:7878".to_string());
+        let cortex_url =
+            std::env::var("CORTEX_URL").unwrap_or_else(|_| "http://localhost:7878".to_string());
         let cortex_token = std::env::var("CORTEX_API_KEY").unwrap_or_default();
-        let cortex_provider = std::env::var("CORTEX_PROVIDER")
-            .unwrap_or_else(|_| "google".to_string());
+        let cortex_provider =
+            std::env::var("CORTEX_PROVIDER").unwrap_or_else(|_| "google".to_string());
+        let cortex_ollama_model = std::env::var("CORTEX_OLLAMA_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let env_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let (api_url, model, api_key) = if env_key.is_empty() {
@@ -128,6 +270,7 @@ impl Default for AiConfig {
             cortex_url,
             cortex_token,
             cortex_provider,
+            cortex_ollama_model,
             api_url,
             model,
             api_key,
@@ -137,6 +280,8 @@ impl Default for AiConfig {
 
 enum ChatWorkerEvent {
     ProjectsLoaded(Result<Vec<CortexProjectItem>, String>),
+    ProjectResolved(Result<(Option<CortexProjectItem>, Option<String>), String>),
+    OllamaModelsLoaded(Result<Vec<String>, String>),
     HistoryLoaded(Result<Vec<ChatMessage>, String>),
     ChatReply(Result<ChatMessage, String>),
     IndexFinished(Result<String, String>),
@@ -228,17 +373,16 @@ fn to_relative_path(project_root: Option<&Path>, file_path: &Path) -> String {
         .to_string()
 }
 
-/// Extrage mențiunile de tip `@fisier.ext` sau `@cale/fisier.ext` și le citește din `project_root`
-fn collect_mentioned_files(
-    prompt: &str,
-    project_root: Option<&Path>,
-) -> Vec<(String, String)> {
+fn collect_mentioned_files(prompt: &str, project_root: Option<&Path>) -> Vec<(String, String)> {
     let mut targets: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
 
     for raw in prompt.split_whitespace() {
         let cleaned = raw.trim_matches(|c: char| {
-            matches!(c, ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '"' | '\'')
+            matches!(
+                c,
+                ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '"' | '\''
+            )
         });
         if let Some(rest) = cleaned.strip_prefix('@') {
             let target = rest.trim();
@@ -262,19 +406,17 @@ fn collect_mentioned_files(
         let target_norm = target.replace('\\', "/");
         let target_lower = target_norm.to_ascii_lowercase();
 
-        // 1. Încercare directă în project_root
         if let Some(root) = project_root {
             let direct = root.join(&target_norm);
             if direct.is_file() {
                 if let Ok(content) = std::fs::read_to_string(&direct) {
                     if content.len() <= 65_000 && found_keys.insert(target_lower.clone()) {
-                        found.push((target_norm, content));
+                        found.push((target_norm.clone(), content));
                         continue;
                     }
                 }
             }
 
-            // 2. Căutare recursivă după nume de fișier sau sufix de cale
             let mut stack = vec![root.to_path_buf()];
             while let Some(dir) = stack.pop() {
                 let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -284,7 +426,10 @@ fn collect_mentioned_files(
                     let path = entry.path();
                     let name = entry.file_name().to_string_lossy().to_string();
                     if path.is_dir() {
-                        if matches!(name.as_str(), ".git" | "target" | "node_modules" | ".idea" | ".vscode") {
+                        if matches!(
+                            name.as_str(),
+                            ".git" | "target" | "node_modules" | ".idea" | ".vscode"
+                        ) {
                             continue;
                         }
                         stack.push(path);
@@ -317,6 +462,13 @@ fn collect_mentioned_files(
     found
 }
 
+fn build_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(120))
+        .build()
+}
+
 fn apply_cortex_auth(req: ureq::Request, token: &str) -> ureq::Request {
     let trimmed = token.trim();
     if trimmed.is_empty() {
@@ -324,6 +476,35 @@ fn apply_cortex_auth(req: ureq::Request, token: &str) -> ureq::Request {
     } else {
         req.set("Authorization", &format!("Bearer {}", trimmed))
     }
+}
+
+fn parse_ollama_models_json(body: &Value) -> Vec<String> {
+    let raw_list = body
+        .get("models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .or_else(|| body.as_array().cloned())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for item in raw_list {
+        let name = item
+            .as_str()
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .or_else(|| item.get("model").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(n) = name {
+            if seen.insert(n.to_ascii_lowercase()) {
+                out.push(n.to_string());
+            }
+        }
+    }
+
+    out
 }
 
 pub struct AiChatPanel {
@@ -334,9 +515,12 @@ pub struct AiChatPanel {
     config: AiConfig,
     projects: Vec<CortexProjectItem>,
     selected_project_id: Option<i64>,
+    ollama_models: Vec<String>,
+    ollama_models_loaded: bool,
     last_matched_root: Option<PathBuf>,
     project_sync_started: bool,
     pub status_note: String,
+    tx: Option<Sender<ChatWorkerEvent>>,
     rx: Option<Receiver<ChatWorkerEvent>>,
     is_loading: bool,
     input_focused: bool,
@@ -345,10 +529,11 @@ pub struct AiChatPanel {
 
 impl Default for AiChatPanel {
     fn default() -> Self {
-        Self {
+        let config = AiConfig::default();
+        let mut panel = Self {
             messages: vec![ChatMessage {
                 role: ChatRole::Assistant,
-                content: "Salut! Sunt conectat la **Cortex Server** (RAG `pgvector` + istoric persistent). Poți folosi `@nume_fisier` pentru a atașa fișiere din proiect și comuta între **Google** și **Ollama**.\n\nApasă **⚙** pentru URL-ul serverului (`http://localhost:7878` sau URL-ul tău HTTPS) și Bearer token.".to_string(),
+                content: "Salut! Sunt conectat la **Cortex Server** (RAG `pgvector` + istoric persistent). Poți folosi `@nume_fisier` pentru a atașa fișiere din proiect și comuta între **Google** și **Ollama** (inclusiv modelul Ollama).\n\nApasă **⚙** pentru URL-ul serverului (`http://localhost:7878` sau URL-ul tău HTTPS) și Bearer token.".to_string(),
                 attached_file: None,
                 mentioned_files: Vec::new(),
                 usage: None,
@@ -356,21 +541,39 @@ impl Default for AiChatPanel {
             input: String::new(),
             include_active_file: true,
             show_settings: false,
-            config: AiConfig::default(),
+            config,
             projects: Vec::new(),
             selected_project_id: None,
+            ollama_models: Vec::new(),
+            ollama_models_loaded: false,
             last_matched_root: None,
             project_sync_started: false,
             status_note: "Cortex: neconectat încă".to_string(),
+            tx: None,
             rx: None,
             is_loading: false,
             input_focused: false,
             focus_input_next_frame: false,
-        }
+        };
+        panel.init_channel();
+        panel
     }
 }
 
 impl AiChatPanel {
+    fn init_channel(&mut self) {
+        if self.tx.is_none() || self.rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.tx = Some(tx);
+            self.rx = Some(rx);
+        }
+    }
+
+    fn sender(&mut self) -> Sender<ChatWorkerEvent> {
+        self.init_channel();
+        self.tx.clone().expect("channel initialized")
+    }
+
     pub fn request_focus(&mut self) {
         self.focus_input_next_frame = true;
     }
@@ -382,59 +585,51 @@ impl AiChatPanel {
                 let base_url = self.config.cortex_url.trim_end_matches('/').to_string();
                 let token = self.config.cortex_token.clone();
                 thread::spawn(move || {
+                    let agent = build_http_agent();
                     let url = format!("{base_url}/api/history?project_id={pid}");
-                    let _ = apply_cortex_auth(ureq::delete(&url), &token).call();
+                    let _ = apply_cortex_auth(agent.delete(&url), &token).call();
                 });
             }
         }
     }
 
-    fn ensure_worker_channel(&mut self, ctx: &egui::Context) -> mpsc::Sender<ChatWorkerEvent> {
-        if self.rx.is_none() {
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
-            let repaint_ctx = ctx.clone();
-            let orig_tx = tx.clone();
-            let (wrap_tx, wrap_rx) = mpsc::channel::<ChatWorkerEvent>();
-            let _ = orig_tx;
-            let _ = tx;
-            // Folosim un singur canal prin înlocuirea rx-ului de mai jos dacă e nevoie
-            let _ = wrap_tx;
-            let _ = wrap_rx;
-            let _ = repaint_ctx;
-        }
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        tx
-    }
-
-    /// Încarcă proiectele de pe Cortex Server și potrivește folderul curent din RED
-    pub fn sync_project_with_root(&mut self, project_root: Option<&Path>, ctx: &egui::Context) {
+    pub fn fetch_ollama_models(&mut self, ctx: &egui::Context) {
         if self.config.mode != ChatBackendMode::CortexServer {
             return;
         }
-
-        let matched_changed = project_root.map(|p| p.to_path_buf()) != self.last_matched_root;
-        if !matched_changed && self.project_sync_started {
-            return;
-        }
-        self.project_sync_started = true;
-        self.last_matched_root = project_root.map(|p| p.to_path_buf());
-
-        let folder_name = project_root
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_ascii_lowercase());
-
         let base_url = self.config.cortex_url.trim_end_matches('/').to_string();
         let token = self.config.cortex_token.clone();
+        let tx = self.sender();
         let repaint_ctx = ctx.clone();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
 
         thread::spawn(move || {
+            let agent = build_http_agent();
+            let url = format!("{base_url}/api/ollama/models");
+            let res = match apply_cortex_auth(agent.get(&url), &token).call() {
+                Ok(resp) => match resp.into_json::<Value>() {
+                    Ok(body) => Ok(parse_ollama_models_json(&body)),
+                    Err(e) => Err(format!("Eroare JSON /api/ollama/models: {e}")),
+                },
+                Err(e) => Err(format!("Eroare /api/ollama/models: {e}")),
+            };
+            let _ = tx.send(ChatWorkerEvent::OllamaModelsLoaded(res));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    pub fn fetch_projects_list(&mut self, ctx: &egui::Context) {
+        if self.config.mode != ChatBackendMode::CortexServer {
+            return;
+        }
+        let base_url = self.config.cortex_url.trim_end_matches('/').to_string();
+        let token = self.config.cortex_token.clone();
+        let tx = self.sender();
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let agent = build_http_agent();
             let url = format!("{base_url}/api/projects");
-            let res = match apply_cortex_auth(ureq::get(&url), &token).call() {
+            let res = match apply_cortex_auth(agent.get(&url), &token).call() {
                 Ok(resp) => match resp.into_json::<Value>() {
                     Ok(arr) => {
                         let mut items = Vec::new();
@@ -463,11 +658,106 @@ impl AiChatPanel {
                 },
                 Err(e) => Err(format!("Cortex /api/projects indisponibil: {e}")),
             };
-
             let _ = tx.send(ChatWorkerEvent::ProjectsLoaded(res));
             repaint_ctx.request_repaint();
-            let _ = folder_name;
         });
+    }
+
+    pub fn resolve_current_project(
+        &mut self,
+        project_root: Option<&Path>,
+        create_if_missing: bool,
+        ctx: &egui::Context,
+    ) {
+        if self.config.mode != ChatBackendMode::CortexServer {
+            return;
+        }
+
+        let manifest = project_root.map(read_cortex_manifest).unwrap_or_default();
+        let folder_name = project_root
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string());
+        let root_path_str = project_root.map(|p| p.to_string_lossy().to_string());
+        let git_remote = manifest
+            .git_remote
+            .or_else(|| project_root.and_then(detect_git_remote));
+
+        let payload = json!({
+            "project_id": manifest.project_id.or(self.selected_project_id),
+            "name": manifest.name.or(folder_name),
+            "root_path": root_path_str,
+            "git_remote": git_remote,
+            "project_type": manifest.project_type,
+            "create_if_missing": create_if_missing,
+        });
+
+        let base_url = self.config.cortex_url.trim_end_matches('/').to_string();
+        let token = self.config.cortex_token.clone();
+        let tx = self.sender();
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let agent = build_http_agent();
+            let url = format!("{base_url}/api/projects/resolve");
+            let res = match apply_cortex_auth(
+                agent.post(&url).set("Content-Type", "application/json"),
+                &token,
+            )
+            .send_json(payload)
+            {
+                Ok(resp) => match resp.into_json::<Value>() {
+                    Ok(body) => {
+                        let matched_by = body
+                            .get("matched_by")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let proj = body.get("project").and_then(|p| {
+                            if p.is_null() {
+                                return None;
+                            }
+                            let id = p.get("id")?.as_i64()?;
+                            let name = p.get("name")?.as_str()?.to_string();
+                            let project_type = p
+                                .get("project_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("cpp_code")
+                                .to_string();
+                            Some(CortexProjectItem {
+                                id,
+                                name,
+                                project_type,
+                            })
+                        });
+                        Ok((proj, matched_by))
+                    }
+                    Err(e) => Err(format!("Eroare JSON /api/projects/resolve: {e}")),
+                },
+                Err(e) => Err(format!("Eroare /api/projects/resolve: {e}")),
+            };
+
+            let _ = tx.send(ChatWorkerEvent::ProjectResolved(res));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    pub fn sync_project_with_root(&mut self, project_root: Option<&Path>, ctx: &egui::Context) {
+        if self.config.mode != ChatBackendMode::CortexServer {
+            return;
+        }
+
+        let matched_changed = project_root.map(|p| p.to_path_buf()) != self.last_matched_root;
+        if !matched_changed && self.project_sync_started {
+            return;
+        }
+        self.project_sync_started = true;
+        self.last_matched_root = project_root.map(|p| p.to_path_buf());
+
+        if !self.ollama_models_loaded {
+            self.fetch_ollama_models(ctx);
+        }
+        self.fetch_projects_list(ctx);
+        self.resolve_current_project(project_root, false, ctx);
     }
 
     pub fn load_history_for_project(&mut self, project_id: i64, ctx: &egui::Context) {
@@ -476,13 +766,13 @@ impl AiChatPanel {
         }
         let base_url = self.config.cortex_url.trim_end_matches('/').to_string();
         let token = self.config.cortex_token.clone();
+        let tx = self.sender();
         let repaint_ctx = ctx.clone();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
 
         thread::spawn(move || {
+            let agent = build_http_agent();
             let url = format!("{base_url}/api/history?project_id={project_id}&limit=20");
-            let res = match apply_cortex_auth(ureq::get(&url), &token).call() {
+            let res = match apply_cortex_auth(agent.get(&url), &token).call() {
                 Ok(resp) => match resp.into_json::<Value>() {
                     Ok(val) => {
                         let mut msgs = Vec::new();
@@ -526,7 +816,6 @@ impl AiChatPanel {
         });
     }
 
-    /// Declanșează indexarea incrementală SHA-256 pe Cortex Server la salvarea unui fișier (`Ctrl+S`)
     pub fn notify_file_saved(
         &mut self,
         project_root: Option<&Path>,
@@ -546,11 +835,11 @@ impl AiChatPanel {
         let base_url = self.config.cortex_url.trim_end_matches('/').to_string();
         let token = self.config.cortex_token.clone();
         let content_owned = content.to_string();
+        let tx = self.sender();
         let repaint_ctx = ctx.clone();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
 
         thread::spawn(move || {
+            let agent = build_http_agent();
             let url = format!("{base_url}/api/index");
             let payload = json!({
                 "project_id": project_id,
@@ -562,7 +851,7 @@ impl AiChatPanel {
             });
 
             let res = match apply_cortex_auth(
-                ureq::post(&url).set("Content-Type", "application/json"),
+                agent.post(&url).set("Content-Type", "application/json"),
                 &token,
             )
             .send_json(payload)
@@ -590,6 +879,7 @@ impl AiChatPanel {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        self.init_channel();
         let mut drained = Vec::new();
         let mut disconnected = false;
 
@@ -611,40 +901,57 @@ impl AiChatPanel {
         for ev in drained {
             match ev {
                 ChatWorkerEvent::ProjectsLoaded(Ok(list)) => {
-                    let target_name = self
-                        .last_matched_root
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .map(|s| s.to_ascii_lowercase());
-
-                    if let Some(ref want) = target_name {
-                        if let Some(found) = list
-                            .iter()
-                            .find(|p| p.name.to_ascii_lowercase() == *want)
-                        {
-                            self.selected_project_id = Some(found.id);
-                        }
-                    }
-
-                    if self.selected_project_id.is_none() {
-                        if let Some(first) = list.first() {
-                            self.selected_project_id = Some(first.id);
-                        }
-                    }
-
                     self.projects = list;
-                    self.status_note = match self.selected_project_id {
-                        Some(id) => format!("Cortex conectat • proiect #{id}"),
-                        None => "Cortex conectat (fără proiecte în DB)".to_string(),
-                    };
-
-                    if let Some(pid) = self.selected_project_id {
-                        should_load_history_for = Some(pid);
+                    if self.selected_project_id.is_none() {
+                        if let Some(first) = self.projects.first() {
+                            self.selected_project_id = Some(first.id);
+                            should_load_history_for = Some(first.id);
+                        }
                     }
                 }
                 ChatWorkerEvent::ProjectsLoaded(Err(err)) => {
                     self.status_note = err;
+                }
+                ChatWorkerEvent::ProjectResolved(Ok((Some(proj), matched_by))) => {
+                    self.selected_project_id = Some(proj.id);
+
+                    if let Some(existing) = self.projects.iter_mut().find(|p| p.id == proj.id) {
+                        *existing = proj.clone();
+                    } else {
+                        self.projects.insert(0, proj.clone());
+                    }
+
+                    if let Some(ref root) = self.last_matched_root {
+                        let existing_manifest = read_cortex_manifest(root);
+                        let git_remote = existing_manifest
+                            .git_remote
+                            .or_else(|| detect_git_remote(root));
+                        write_cortex_manifest(
+                            root,
+                            proj.id,
+                            &proj.name,
+                            &proj.project_type,
+                            git_remote.as_deref(),
+                        );
+                    }
+
+                    let reason = matched_by.unwrap_or_else(|| "resolve".to_string());
+                    self.status_note = format!("Cortex #{} ({}) • {reason}", proj.id, proj.name);
+                    should_load_history_for = Some(proj.id);
+                }
+                ChatWorkerEvent::ProjectResolved(Ok((None, _))) => {
+                    self.status_note =
+                        "Folderul nu este legat de un proiect Cortex (apasă Creează în ⚙)".to_string();
+                }
+                ChatWorkerEvent::ProjectResolved(Err(err)) => {
+                    self.status_note = err;
+                }
+                ChatWorkerEvent::OllamaModelsLoaded(Ok(models)) => {
+                    self.ollama_models_loaded = true;
+                    self.ollama_models = models;
+                }
+                ChatWorkerEvent::OllamaModelsLoaded(Err(_err)) => {
+                    self.ollama_models_loaded = true;
                 }
                 ChatWorkerEvent::HistoryLoaded(Ok(msgs)) => {
                     if !msgs.is_empty() {
@@ -684,7 +991,6 @@ impl AiChatPanel {
             self.is_loading = false;
         }
 
-        let _ = ensure_worker_channel_noop(ctx);
         if let Some(pid) = should_load_history_for {
             self.load_history_for_project(pid, ctx);
         }
@@ -716,8 +1022,8 @@ impl AiChatPanel {
         self.messages.push(ChatMessage {
             role: ChatRole::User,
             content: prompt.clone(),
-            attached_file: attached_name.clone(),
-            mentioned_files: mentioned_names.clone(),
+            attached_file: attached_name,
+            mentioned_files: mentioned_names,
             usage: None,
         });
 
@@ -748,7 +1054,6 @@ impl AiChatPanel {
             })
             .collect();
 
-        // Fallback history pentru modul OpenAI-compatibil
         let mut api_messages = vec![json!({
             "role": "system",
             "content": "You are an expert Rust and software engineering assistant embedded inside the RED code editor. Be concise, accurate, and wrap code snippets in fenced markdown code blocks with the language identifier."
@@ -785,29 +1090,40 @@ impl AiChatPanel {
             }
         }
 
-        let (tx, rx) = mpsc::channel();
+        let tx = self.sender();
         let repaint_ctx = ctx.clone();
-        self.rx = Some(rx);
         self.is_loading = true;
 
         thread::spawn(move || {
+            let agent = build_http_agent();
             let event = match config.mode {
                 ChatBackendMode::CortexServer => {
                     if let Some(project_id) = selected_pid {
-                        let url = format!(
-                            "{}/api/chat",
-                            config.cortex_url.trim_end_matches('/')
-                        );
+                        let url =
+                            format!("{}/api/chat", config.cortex_url.trim_end_matches('/'));
+                        let ollama_model_val = if config.cortex_provider == "ollama" {
+                            config
+                                .cortex_ollama_model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(Value::from)
+                                .unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        };
+
                         let payload = json!({
                             "project_id": project_id,
                             "message": prompt,
                             "llm_provider": config.cortex_provider,
+                            "ollama_model": ollama_model_val,
                             "active_file": active_payload,
                             "mentioned_files": mentioned_payload
                         });
 
                         let res = match apply_cortex_auth(
-                            ureq::post(&url).set("Content-Type", "application/json"),
+                            agent.post(&url).set("Content-Type", "application/json"),
                             &config.cortex_token,
                         )
                         .send_json(payload)
@@ -853,7 +1169,7 @@ impl AiChatPanel {
                     });
 
                     let mut req =
-                        ureq::post(&config.api_url).set("Content-Type", "application/json");
+                        agent.post(&config.api_url).set("Content-Type", "application/json");
                     if !config.api_key.trim().is_empty() {
                         req = req.set(
                             "Authorization",
@@ -928,7 +1244,7 @@ impl AiChatPanel {
         };
 
         // 1. Header bar
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong("AI CHAT");
             if self.config.mode == ChatBackendMode::CortexServer {
                 if ui
@@ -944,7 +1260,43 @@ impl AiChatPanel {
                     .clicked()
                 {
                     self.config.cortex_provider = "ollama".to_string();
+                    if self.ollama_models.is_empty() {
+                        self.fetch_ollama_models(ctx);
+                    }
                 }
+
+                if self.config.cortex_provider == "ollama" {
+                    let current_model_label = self
+                        .config
+                        .cortex_ollama_model
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Implicit (.env)");
+
+                    egui::ComboBox::from_id_salt("cortex_ollama_model_header_combo")
+                        .selected_text(current_model_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.config.cortex_ollama_model.is_none(),
+                                    "Implicit (.env)",
+                                )
+                                .clicked()
+                            {
+                                self.config.cortex_ollama_model = None;
+                            }
+                            for m in &self.ollama_models {
+                                let is_sel = self.config.cortex_ollama_model.as_deref()
+                                    == Some(m.as_str());
+                                if ui.selectable_label(is_sel, m).clicked() {
+                                    self.config.cortex_ollama_model = Some(m.clone());
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Alege modelul Ollama folosit pe server");
+                }
+
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -964,11 +1316,12 @@ impl AiChatPanel {
                 }
                 if ui
                     .small_button("↻")
-                    .on_hover_text("Reîncarcă proiectele și istoricul din Cortex")
+                    .on_hover_text("Reîncarcă proiectele, modelele Ollama și istoricul")
                     .clicked()
                 {
                     self.last_matched_root = None;
                     self.project_sync_started = false;
+                    self.ollama_models_loaded = false;
                     self.sync_project_with_root(project_root, ctx);
                 }
                 if ui
@@ -1032,37 +1385,158 @@ impl AiChatPanel {
                                 .desired_width(f32::INFINITY),
                         );
 
-                        if !self.projects.is_empty() {
-                            ui.small("Proiect Cortex:");
-                            let current_label = self
-                                .projects
-                                .iter()
-                                .find(|p| Some(p.id) == self.selected_project_id)
-                                .map(|p| format!("#{} — {} [{}]", p.id, p.name, p.project_type))
-                                .unwrap_or_else(|| "Selectează".to_string());
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("💾 Salvează în .env")
+                                .on_hover_text(
+                                    "Scrie CORTEX_URL și CORTEX_API_KEY în .env și reconectează",
+                                )
+                                .clicked()
+                            {
+                                self.save_cortex_settings_to_dotenv();
+                                self.last_matched_root = None;
+                                self.project_sync_started = false;
+                                self.ollama_models_loaded = false;
+                                self.sync_project_with_root(project_root, ctx);
+                            }
+                        });
 
-                            let mut project_to_load = None;
-                            egui::ComboBox::from_id_salt("cortex_project_combo")
-                                .selected_text(current_label)
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    for p in &self.projects {
-                                        let label =
-                                            format!("#{} — {} [{}]", p.id, p.name, p.project_type);
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.selected_project_id,
-                                                Some(p.id),
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            project_to_load = Some(p.id);
-                                        }
+                        let selected_model_label = self
+                            .config
+                            .cortex_ollama_model
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Implicit (.env)");
+
+                        egui::ComboBox::from_id_salt("cortex_ollama_model_settings_combo")
+                            .selected_text(selected_model_label)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.config.cortex_ollama_model.is_none(),
+                                        "Implicit (.env)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.config.cortex_ollama_model = None;
+                                }
+                                for model_name in &self.ollama_models {
+                                    let checked = self.config.cortex_ollama_model.as_deref()
+                                        == Some(model_name.as_str());
+                                    if ui.selectable_label(checked, model_name).clicked() {
+                                        self.config.cortex_ollama_model = Some(model_name.clone());
                                     }
-                                });
-                            if let Some(project_id) = project_to_load {
-                                self.load_history_for_project(project_id, ctx);
+                                }
+                            });
+
+                        let mut model_input = self
+                            .config
+                            .cortex_ollama_model
+                            .clone()
+                            .unwrap_or_default();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut model_input)
+                                    .hint_text("Sau scrie manual modelul (gol = implicit .env)")
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            let trimmed = model_input.trim().to_string();
+                            self.config.cortex_ollama_model = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed)
+                            };
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.small("Proiect Cortex:");
+                            if ui
+                                .small_button("Leagă / Creează")
+                                .on_hover_text(
+                                    "Rezolvă sau creează proiectul în Cortex și salvează .cortex.toml",
+                                )
+                                .clicked()
+                            {
+                                self.resolve_current_project(project_root, true, ctx);
+                            }
+                        });
+
+                        let current_label = self
+                            .projects
+                            .iter()
+                            .find(|p| Some(p.id) == self.selected_project_id)
+                            .map(|p| format!("#{} — {} [{}]", p.id, p.name, p.project_type))
+                            .unwrap_or_else(|| {
+                                if self.projects.is_empty() {
+                                    "Niciun proiect încărcat (apasă ↻)".to_string()
+                                } else {
+                                    "Selectează proiectul".to_string()
+                                }
+                            });
+
+                        let mut project_to_load = None;
+                        egui::ComboBox::from_id_salt("cortex_project_combo")
+                            .selected_text(current_label)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for p in &self.projects {
+                                    let label =
+                                        format!("#{} — {} [{}]", p.id, p.name, p.project_type);
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.selected_project_id,
+                                            Some(p.id),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        project_to_load = Some(p.id);
+                                    }
+                                }
+                            });
+                        if let Some(project_id) = project_to_load {
+                            if let Some(root) = project_root {
+                                if let Some(proj) =
+                                    self.projects.iter().find(|p| p.id == project_id)
+                                {
+                                    let existing = read_cortex_manifest(root);
+                                    let gr = existing
+                                        .git_remote
+                                        .or_else(|| detect_git_remote(root));
+                                    write_cortex_manifest(
+                                        root,
+                                        proj.id,
+                                        &proj.name,
+                                        &proj.project_type,
+                                        gr.as_deref(),
+                                    );
+                                }
+                            }
+                            self.load_history_for_project(project_id, ctx);
+                        }
+
+                        let mut manual_pid = self
+                            .selected_project_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_default();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut manual_pid)
+                                    .hint_text("Sau ID proiect manual (ex. 3)")
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            if let Ok(id) = manual_pid.trim().parse::<i64>() {
+                                if id > 0 {
+                                    self.selected_project_id = Some(id);
+                                    self.load_history_for_project(id, ctx);
+                                }
                             }
                         }
                     } else {
@@ -1178,9 +1652,8 @@ impl AiChatPanel {
                                                                 )
                                                                 .clicked()
                                                             {
-                                                                action = AiAction::InsertCode(
-                                                                    code.clone(),
-                                                                );
+                                                                action =
+                                                                    AiAction::InsertCode(code.clone());
                                                             }
                                                             if ui
                                                                 .small_button("Apply")
@@ -1265,10 +1738,17 @@ impl AiChatPanel {
 
         ui.horizontal(|ui| {
             let active_info = if self.config.mode == ChatBackendMode::CortexServer {
-                format!(
-                    "{} • {}",
-                    self.config.cortex_provider, self.status_note
-                )
+                if self.config.cortex_provider == "ollama" {
+                    let m = self
+                        .config
+                        .cortex_ollama_model
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default");
+                    format!("ollama ({m}) • {}", self.status_note)
+                } else {
+                    format!("{} • {}", self.config.cortex_provider, self.status_note)
+                }
             } else {
                 self.config.model.clone()
             };
@@ -1292,13 +1772,33 @@ impl AiChatPanel {
 
         (close_panel, action)
     }
-}
 
-fn ensure_worker_channel_noop(_ctx: &egui::Context) {}
+    fn save_cortex_settings_to_dotenv(&mut self) {
+                    let url = self.config.cortex_url.trim().to_string();
+                    let token = self.config.cortex_token.trim().to_string();
+                    let provider = self.config.cortex_provider.trim().to_string();
+                    let ollama_model = self
+                        .config
+                        .cortex_ollama_model
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
 
-fn build_http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(5))
-        .timeout_read(std::time::Duration::from_secs(90))
-        .build()
+                    let updates = [
+                        ("CORTEX_URL", url.as_str()),
+                        ("CORTEX_API_KEY", token.as_str()),
+                        ("CORTEX_PROVIDER", provider.as_str()),
+                        ("CORTEX_OLLAMA_MODEL", ollama_model.as_str()),
+                    ];
+
+                    match upsert_dotenv_keys(Path::new(".env"), &updates) {
+                        Ok(()) => {
+                            self.status_note = "Salvat în .env".to_string();
+                        }
+                        Err(err) => {
+                            self.status_note = err;
+                        }
+                    }
+                }
 }
