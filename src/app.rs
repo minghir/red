@@ -24,6 +24,32 @@ pub struct Tab {
     pub is_dirty: bool,
 }
 
+fn load_embedded_icon() -> egui::IconData {
+    let bytes = include_bytes!("../assets/red.ico");
+    let dir = ico::IconDir::read(std::io::Cursor::new(bytes))
+        .expect("Fisierul assets/red.ico este invalid");
+
+    let best_entry = dir
+        .entries()
+        .iter()
+        .max_by_key(|e| {
+            let is_32bit = if e.bits_per_pixel() == 32 || (e.is_png() && e.bits_per_pixel() == 0) {
+                1
+            } else {
+                0
+            };
+            (is_32bit, e.width())
+        })
+        .expect("Fisierul .ico nu contine nicio imagine");
+
+    let img = best_entry.decode().expect("Eroare decodare iconita");
+    egui::IconData {
+        width: img.width(),
+        height: img.height(),
+        rgba: img.rgba_data().to_vec(),
+    }
+}
+
 impl Tab {
     pub fn new(id: usize) -> Self {
         Self {
@@ -899,7 +925,7 @@ pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_icon(generate_red_icon()),
+            .with_icon(load_embedded_icon()),
         ..Default::default()
     };
 
@@ -909,6 +935,7 @@ pub fn run() -> eframe::Result {
         Box::new(|_| Ok(Box::new(RedApp::default()))),
     )
 }
+
 
 fn generate_red_icon() -> egui::IconData {
     const SIZE: usize = 64;

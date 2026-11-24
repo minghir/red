@@ -17,3 +17,8 @@ sha2 = "0.10"
 dotenvy = "0.15"
 cortex_core = { path = "../cortex/crates/cortex_core" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+ico = "0.4"
+
+
+[build-dependencies]
+winresource = "0.1"
