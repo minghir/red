@@ -474,7 +474,6 @@ impl CortexChatPanel {
         thread::spawn(move || {
             let res = rt.block_on(async move {
                 CortexEngine::connect(db_url.as_deref())
-                    .await
                     .map_err(|e| format!("Eroare conectare DB: {e}"))
             });
             let _ = tx.send(LocalWorkerEvent::EngineConnected(res));
